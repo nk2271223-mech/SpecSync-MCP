@@ -13,7 +13,7 @@ const DEFAULT_PROMO_CATALOG = {
 };
 
 function roundCurrency(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  return Math.round((value + Number.EPSILON * Math.abs(value)) * 100) / 100;
 }
 
 /**
