@@ -1,0 +1,10 @@
+{
+  "name": "specsync-demo-app",
+  "version": "1.0.0",
+  "description": "Self-contained demo application illustrating acceptance-criteria-mapped CI verification for SpecSync MCP.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/orderDiscount.test.mjs"
+  }
+}

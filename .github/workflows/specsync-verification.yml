@@ -1,0 +1,68 @@
+name: SpecSync CI Verification
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      issue_key:
+        description: "Jira issue key (for example SPEC-1)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-acceptance-criteria:
+    name: Run Demo Tests and Report to SpecSync
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install demo dependencies (if lockfile present)
+        run: |
+          if [ -f demo-app/package-lock.json ]; then
+            npm ci --prefix demo-app
+          else
+            echo "No external dependencies required for demo-app."
+          fi
+
+      - name: Run demo application tests
+        id: run_tests
+        continue-on-error: true
+        run: npm test --prefix demo-app
+
+      - name: Sign and send verification results to SpecSync Webtrigger
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)
+        env:
+          SPECSYNC_CI_WEBHOOK_URL: ${{ secrets.SPECSYNC_CI_WEBHOOK_URL }}
+          SPECSYNC_CI_WEBHOOK_SECRET: ${{ secrets.SPECSYNC_CI_WEBHOOK_SECRET }}
+          SPECSYNC_ISSUE_KEY: ${{ vars.SPECSYNC_ISSUE_KEY }}
+          INPUT_ISSUE_KEY: ${{ github.event.inputs.issue_key }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          TESTS_STEP_OUTCOME: ${{ steps.run_tests.outcome }}
+        run: node .github/scripts/specsync-ci-report.mjs
+
+      - name: Skip SpecSync reporting for external fork pull requests
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
+        run: |
+          echo "Skipping SpecSync Webtrigger reporting for external fork pull request (repository secrets are not exposed to fork PRs)."
+          if [ "${{ steps.run_tests.outcome }}" != "success" ]; then
+            echo "Demo tests failed on fork pull request."
+            exit 1
+          fi

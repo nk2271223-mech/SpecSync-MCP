@@ -1,0 +1,22 @@
+{
+  "criteria": [
+    {
+      "acId": "AC-1",
+      "testFile": "demo-app/test/orderDiscount.test.mjs",
+      "testNamePattern": "\\[AC-1\\]",
+      "testReference": "demo-app/test/orderDiscount.test.mjs#AC-1"
+    },
+    {
+      "acId": "AC-2",
+      "testFile": "demo-app/test/orderDiscount.test.mjs",
+      "testNamePattern": "\\[AC-2\\]",
+      "testReference": "demo-app/test/orderDiscount.test.mjs#AC-2"
+    },
+    {
+      "acId": "AC-3",
+      "testFile": "demo-app/test/orderDiscount.test.mjs",
+      "testNamePattern": "\\[AC-3\\]",
+      "testReference": "demo-app/test/orderDiscount.test.mjs#AC-3"
+    }
+  ]
+}

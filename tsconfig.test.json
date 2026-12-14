@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "noEmit": false,
+    "outDir": ".test-dist",
+    "rootDir": "."
+  },
+  "include": [
+    "src/ci/**/*",
+    "src/domain/**/*",
+    "src/frontend/viewModel.ts",
+    "src/jira/**/*",
+    "src/mcp/**/*",
+    "src/resolver/**/*",
+    "src/storage/**/*",
+    "tests/**/*"
+  ]
+}

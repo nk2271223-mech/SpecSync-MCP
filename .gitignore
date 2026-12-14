@@ -1,0 +1,28 @@
+node_modules/
+.idea/
+
+/.forge/
+.test-dist/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build and test output
+dist/
+coverage/
+
+# OS, editor, TypeScript, and log files
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+.vscode/
+*.log
+npm-debug.log*

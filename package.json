@@ -1,0 +1,23 @@
+{
+  "name": "specsync-mcp",
+  "version": "0.1.0",
+  "description": "SpecSync MCP — Verification layer connecting Jira acceptance criteria, AI coding assistants, and independent CI test results.",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test \".test-dist/tests/**/*.test.js\"",
+    "lint": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^7.2.2",
+    "@forge/bridge": "^7.5.0",
+    "@forge/kvs": "^1.0.0",
+    "@forge/react": "^11.0.0",
+    "@forge/resolver": "^1.6.0",
+    "react": "^18.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  }
+}

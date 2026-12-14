@@ -1,0 +1,99 @@
+modules:
+  jira:issuePanel:
+    - key: specsync-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: SpecSync Verification
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:mcp:
+    - key: specsync-mcp-server
+      name: SpecSync MCP
+      tools:
+        - get_issue_spec_contract
+        - submit_ac_verification
+  action:
+    - key: get_issue_spec_contract
+      name: Get Issue Spec Contract
+      function: mcp-get-spec
+      actionVerb: GET
+      description: Retrieve a Jira issue summary, structured acceptance criteria, and current AI/CI verification status and evidence.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: Jira issue key (for example PROJ-123).
+    - key: submit_ac_verification
+      name: Submit AC Verification
+      function: mcp-submit-ac
+      actionVerb: CREATE
+      description: Submit an AI coding assistant self-reported verification report (recorded only as AI_REPORTED, never CI_VERIFIED) for an existing criterion.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: Jira issue key (for example PROJ-123).
+        acId:
+          title: Acceptance Criterion ID
+          type: string
+          required: true
+          description: Acceptance criterion identifier (for example AC-1).
+        summary:
+          title: Verification Summary
+          type: string
+          required: true
+          description: Summary of changes and self-verification checks performed by the AI assistant.
+        changedFiles:
+          title: Changed Files
+          type: string
+          required: true
+          description: Comma-separated or JSON array string of modified file paths.
+        testReference:
+          title: Test Reference
+          type: string
+          required: false
+          description: Optional test file path, command, or test case reference.
+        commitSha:
+          title: Commit SHA
+          type: string
+          required: false
+          description: Optional Git commit SHA (7-40 hex chars) associated with the changes.
+  webtrigger:
+    - key: ci-verification-webtrigger
+      function: ci-webtrigger-fn
+      response:
+        type: dynamic
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: mcp-get-spec
+      handler: index.getIssueSpecContract
+    - key: mcp-submit-ac
+      handler: index.submitAcVerification
+    - key: ci-webtrigger-fn
+      handler: index.ciVerificationWebtrigger
+resources:
+  - key: main
+    path: src/frontend/index.tsx
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+app:
+  description: SpecSync MCP connects Jira acceptance criteria with AI coding assistants and independent CI verification evidence.
+  rovo:
+    tag: specsync
+    description: Verification layer linking Jira acceptance criteria, AI reports, and CI evidence.
+    keywords:
+      - jira
+      - verification
+      - acceptance-criteria
+      - ci
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/099337cf-720f-424a-815d-d7a7b4ef081e
