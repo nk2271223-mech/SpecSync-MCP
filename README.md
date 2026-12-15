@@ -99,9 +99,20 @@ forge install --non-interactive --upgrade --site <your-site>.atlassian.net --pro
 forge webtrigger create
 ```
 
-Enable the `SpecSync MCP` server tools for your site in Atlassian Administration (**Connected apps**) so MCP clients can discover `get_issue_spec_contract` and `submit_ac_verification`. See [`SKILL.md`](./SKILL.md) for AI assistant usage instructions and tool examples.
+Enable the `SpecSync MCP` server tools for your site in Atlassian Administration (**Connected apps**) so MCP clients can discover them.
 
-### 2. GitHub Actions Secrets & Variables
+### 2. Connect an MCP Client & AI Assistant
+
+1. **Enable the MCP server on your site:** In Atlassian Administration -> **Connected apps**, ensure **SpecSync MCP** is enabled for your target Jira Cloud site.
+2. **Connect your AI coding client:** Connect Claude Code, Cursor, VS Code, Antigravity, or another Rovo MCP-compatible client to your Atlassian site's MCP server.
+3. **Environment-specific tool names:** Forge exposes `get_issue_spec_contract` and `submit_ac_verification` in `production`, and appends the environment suffix in non-production environments:
+   * **`development`:** `get_issue_spec_contract_development`, `submit_ac_verification_development`
+   * **`staging`:** `get_issue_spec_contract_staging`, `submit_ac_verification_staging`
+4. **Authorize user-scoped Jira access:** Because `get_issue_spec_contract` calls Jira via `api.asUser().requestJira(...)`, complete the Atlassian OAuth consent prompt when prompted on first use (otherwise calls return `401 NEEDS_AUTHENTICATION_ERR`).
+5. **Follow the AI workflow guide:** See [`SKILL.md`](./SKILL.md) for the complete 6-step AI-agent workflow (mandatory criteria sync before CI, full 40-character `git rev-parse HEAD` commit SHA matching, `CI_FAILED` remediation, and troubleshooting).
+6. **View results in Jira:** Open any synced issue in the internal Jira **new issue view** (`/browse/<ISSUE-KEY>`), click **`+ Add`** / **`Apps`** / **`•••`** below the summary, and select **`SpecSync Verification`** (requires **Edit Issues** permission; Jira Admins can pin it via **`•••` -> `Show for all work items`**).
+
+### 3. GitHub Actions Secrets & Variables
 
 In your GitHub repository (**Settings -> Secrets and variables -> Actions**):
 
