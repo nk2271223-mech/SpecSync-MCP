@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -41,6 +43,18 @@ async function loadCiReportModule() {
         text: () => Promise<string>;
       }>;
     }) => Promise<{ status: number; body: string }>;
+    runCriterionTest: (options: {
+      testFile: unknown;
+      testNamePattern: unknown;
+      cwd?: string;
+    }) => {
+      passed: boolean;
+      exitCode: number;
+      matchedTests: number;
+      stdout: string;
+      stderr: string;
+    };
+    validateCriteriaMappings: (criteria: unknown, cwd?: string) => unknown[];
     runSpecSyncCi: (options?: Record<string, unknown>) => Promise<{
       issueKey: string;
       deliveryResults: Array<{ acId: string; conclusion: string; status: number }>;
@@ -377,4 +391,451 @@ test('CI workflow script sanitizes and truncates non-2xx Webtrigger error bodies
       return true;
     }
   );
+});
+
+async function createCiTestHarness(issueKey: string) {
+  const secret = 'ephemeral-ci-test-secret';
+  const kvsBackend = createInMemoryKvsBackend();
+  const criterionRepo = new CriterionRepository(kvsBackend);
+  const queryService = new VerificationQueryService(kvsBackend);
+
+  for (const acId of ['AC-1', 'AC-2', 'AC-3']) {
+    await criterionRepo.upsertCriterion({
+      issueKey,
+      criterionId: acId,
+      description: `Demo requirement ${acId}`,
+    });
+  }
+
+  const webtriggerHandler = createCiWebtriggerHandler({
+    kvsBackend,
+    signatureVerifier: createHmacSignatureVerifier({
+      secretProvider: () => secret,
+    }),
+  });
+
+  const mockFetch = async (
+    _url: string,
+    init: { method: string; headers: Record<string, string>; body: string }
+  ) => {
+    const headerArrays: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(init.headers)) {
+      headerArrays[k] = [v];
+    }
+    const res = await webtriggerHandler({
+      method: init.method as 'POST',
+      body: init.body,
+      path: '/ci-verification',
+      headers: headerArrays,
+      queryParameters: {},
+    });
+    return {
+      ok: res.statusCode >= 200 && res.statusCode < 300,
+      status: res.statusCode,
+      text: async () => res.body ?? '',
+    };
+  };
+
+  return {
+    secret,
+    queryService,
+    mockFetch,
+    baseEnv: {
+      SPECSYNC_CI_WEBHOOK_URL: 'https://example.invalid/webtrigger',
+      SPECSYNC_CI_WEBHOOK_SECRET: secret,
+      SPECSYNC_ISSUE_KEY: issueKey,
+      GITHUB_REPOSITORY: 'specsync-org/specsync-demo',
+      GITHUB_WORKFLOW: 'SpecSync CI Verification',
+      GITHUB_RUN_ID: '424244',
+      GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+      GITHUB_SERVER_URL: 'https://github.com',
+    },
+  };
+}
+
+test('CI workflow script isolates per-criterion results when one criterion fails and others pass', async () => {
+  const { runSpecSyncCi } = await loadCiReportModule();
+  const harness = await createCiTestHarness('SPEC-803');
+
+  await assert.rejects(
+    () =>
+      runSpecSyncCi({
+        cwd: REPO_ROOT,
+        env: {
+          ...harness.baseEnv,
+          TESTS_STEP_OUTCOME: 'failure',
+        },
+        testRunner: ({ testNamePattern }: { testNamePattern?: string }) => {
+          const isAc3 = testNamePattern?.includes('AC-3') ?? false;
+          return {
+            passed: !isAc3,
+            exitCode: isAc3 ? 1 : 0,
+            stdout: '',
+            stderr: isAc3 ? 'AC-3 failed' : '',
+          };
+        },
+        fetchImpl: harness.mockFetch,
+      }),
+    /CI_FAILED status was reported/
+  );
+
+  const summary = await harness.queryService.getIssueVerificationSummary('SPEC-803');
+  assert.equal(summary.counts.CI_VERIFIED, 2);
+  assert.equal(summary.counts.CI_FAILED, 1);
+
+  const byId = new Map(summary.criteria.map((c) => [c.criterion.criterionId, c.status]));
+  assert.equal(byId.get('AC-1'), 'CI_VERIFIED');
+  assert.equal(byId.get('AC-2'), 'CI_VERIFIED');
+  assert.equal(byId.get('AC-3'), 'CI_FAILED');
+});
+
+test('CI workflow script isolates per-criterion results when multiple criteria fail', async () => {
+  const { runSpecSyncCi } = await loadCiReportModule();
+  const harness = await createCiTestHarness('SPEC-804');
+
+  await assert.rejects(
+    () =>
+      runSpecSyncCi({
+        cwd: REPO_ROOT,
+        env: {
+          ...harness.baseEnv,
+          GITHUB_RUN_ID: '424245',
+          TESTS_STEP_OUTCOME: 'failure',
+        },
+        testRunner: ({ testNamePattern }: { testNamePattern?: string }) => {
+          const isAc1 = testNamePattern?.includes('AC-1') ?? false;
+          return {
+            passed: isAc1,
+            exitCode: isAc1 ? 0 : 1,
+            stdout: '',
+            stderr: isAc1 ? '' : 'failed',
+          };
+        },
+        fetchImpl: harness.mockFetch,
+      }),
+    /CI_FAILED status was reported/
+  );
+
+  const summary = await harness.queryService.getIssueVerificationSummary('SPEC-804');
+  assert.equal(summary.counts.CI_VERIFIED, 1);
+  assert.equal(summary.counts.CI_FAILED, 2);
+
+  const byId = new Map(summary.criteria.map((c) => [c.criterion.criterionId, c.status]));
+  assert.equal(byId.get('AC-1'), 'CI_VERIFIED');
+  assert.equal(byId.get('AC-2'), 'CI_FAILED');
+  assert.equal(byId.get('AC-3'), 'CI_FAILED');
+});
+
+test('CI workflow script marks all criteria CI_FAILED on cancelled or skipped infrastructure runs', async () => {
+  const { runSpecSyncCi } = await loadCiReportModule();
+
+  for (const [index, outcome] of (['cancelled', 'skipped'] as const).entries()) {
+    const issueKey = `SPEC-80${5 + index}`;
+    const harness = await createCiTestHarness(issueKey);
+    let runnerCalled = false;
+
+    await assert.rejects(
+      () =>
+        runSpecSyncCi({
+          cwd: REPO_ROOT,
+          env: {
+            ...harness.baseEnv,
+            GITHUB_RUN_ID: String(424246 + index),
+            TESTS_STEP_OUTCOME: outcome,
+          },
+          testRunner: () => {
+            runnerCalled = true;
+            return { passed: true, exitCode: 0, stdout: '', stderr: '' };
+          },
+          fetchImpl: harness.mockFetch,
+        }),
+      /CI_FAILED status was reported/
+    );
+
+    assert.equal(runnerCalled, false);
+    const summary = await harness.queryService.getIssueVerificationSummary(issueKey);
+    assert.equal(summary.counts.CI_VERIFIED, 0);
+    assert.equal(summary.counts.CI_FAILED, 3);
+    if (outcome === 'cancelled') {
+      assert.ok(summary.criteria.every((c) => c.latestCiEvidence?.summary.includes('cancelled')));
+    }
+  }
+});
+
+test('runCriterionTest passes only when actual matching tests pass and fails on zero-match, skipped, or failing subprocess tests', async () => {
+  const { runCriterionTest } = await loadCiReportModule();
+
+  // 1. Valid pattern matching actual passing tests in demo-app
+  const passResult = runCriterionTest({
+    testFile: 'demo-app/test/orderDiscount.test.mjs',
+    testNamePattern: '\\[AC-1\\]',
+    cwd: REPO_ROOT,
+  });
+  assert.equal(passResult.passed, true);
+  assert.equal(passResult.exitCode, 0);
+  assert.equal(passResult.matchedTests, 2);
+
+  // 2. Pattern matching zero tests must fail even though Node exits 0
+  const zeroMatchResult = runCriterionTest({
+    testFile: 'demo-app/test/orderDiscount.test.mjs',
+    testNamePattern: '\\[AC-999\\]',
+    cwd: REPO_ROOT,
+  });
+  assert.equal(zeroMatchResult.passed, false);
+  assert.equal(zeroMatchResult.matchedTests, 0);
+
+  // 3. Pattern matching the test filename wrapper itself with zero matching inner tests must fail
+  const wrapperMatchResult = runCriterionTest({
+    testFile: 'demo-app/test/orderDiscount.test.mjs',
+    testNamePattern: 'orderDiscount\\.test\\.mjs',
+    cwd: REPO_ROOT,
+  });
+  assert.equal(wrapperMatchResult.passed, false);
+  assert.equal(wrapperMatchResult.matchedTests, 0);
+
+  // 4. Missing, empty, invalid regex, or missing file must fail closed
+  assert.equal(
+    runCriterionTest({ testFile: 'demo-app/test/orderDiscount.test.mjs', testNamePattern: undefined, cwd: REPO_ROOT }).passed,
+    false
+  );
+  assert.equal(
+    runCriterionTest({ testFile: 'demo-app/test/orderDiscount.test.mjs', testNamePattern: '   ', cwd: REPO_ROOT }).passed,
+    false
+  );
+  assert.equal(
+    runCriterionTest({ testFile: 'demo-app/test/orderDiscount.test.mjs', testNamePattern: '[unclosed', cwd: REPO_ROOT }).passed,
+    false
+  );
+  assert.equal(
+    runCriterionTest({ testFile: 'demo-app/test/nonexistent.test.mjs', testNamePattern: '\\[AC-1\\]', cwd: REPO_ROOT }).passed,
+    false
+  );
+
+  // 5. Real subprocess failure, skipped-only, and empty-file cases
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'specsync-subproc-'));
+  try {
+    const mixedFile = path.join(tmpDir, 'mixed.test.mjs');
+    const emptyFile = path.join(tmpDir, 'empty.test.mjs');
+    const skipFile = path.join(tmpDir, 'skip.test.mjs');
+
+    fs.writeFileSync(
+      mixedFile,
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('[AC-1] passes', () => { assert.equal(1, 1); });",
+        "test('[AC-2] fails', () => { assert.equal(1, 2); });",
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(emptyFile, 'export const noop = true;\n', 'utf8');
+    fs.writeFileSync(
+      skipFile,
+      "import test from 'node:test';\ntest('[AC-1] skipped only', { skip: true }, () => {});\n",
+      'utf8'
+    );
+
+    const mixedPass = runCriterionTest({ testFile: mixedFile, testNamePattern: '\\[AC-1\\]', cwd: tmpDir });
+    assert.equal(mixedPass.passed, true);
+    assert.equal(mixedPass.matchedTests, 1);
+
+    const mixedFail = runCriterionTest({ testFile: mixedFile, testNamePattern: '\\[AC-2\\]', cwd: tmpDir });
+    assert.equal(mixedFail.passed, false);
+
+    const emptyRes = runCriterionTest({ testFile: emptyFile, testNamePattern: '\\[AC-1\\]', cwd: tmpDir });
+    assert.equal(emptyRes.passed, false);
+
+    const skipRes = runCriterionTest({ testFile: skipFile, testNamePattern: '\\[AC-1\\]', cwd: tmpDir });
+    assert.equal(skipRes.passed, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runSpecSyncCi rejects invalid criterion mappings before running tests or calling Webtrigger', async () => {
+  const { runSpecSyncCi } = await loadCiReportModule();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'specsync-cfg-'));
+
+  try {
+    const validTestFile = path.join(tmpDir, 'valid.test.mjs');
+    fs.writeFileSync(validTestFile, "import test from 'node:test'; test('[AC-1] ok', () => {});\n", 'utf8');
+
+    const invalidCases = [
+      {
+        label: 'missing testNamePattern',
+        criteria: [{ acId: 'AC-1', testFile: validTestFile, testReference: 'ref#AC-1' }],
+        expectedError: /missing non-empty "testNamePattern"/,
+      },
+      {
+        label: 'empty testNamePattern',
+        criteria: [{ acId: 'AC-1', testFile: validTestFile, testNamePattern: '   ', testReference: 'ref#AC-1' }],
+        expectedError: /missing non-empty "testNamePattern"/,
+      },
+      {
+        label: 'invalid regex',
+        criteria: [{ acId: 'AC-1', testFile: validTestFile, testNamePattern: '[bad-regex', testReference: 'ref#AC-1' }],
+        expectedError: /not a valid regular expression/,
+      },
+      {
+        label: 'missing testFile',
+        criteria: [{ acId: 'AC-1', testFile: path.join(tmpDir, 'missing.test.mjs'), testNamePattern: '\\[AC-1\\]', testReference: 'ref#AC-1' }],
+        expectedError: /does not exist/,
+      },
+      {
+        label: 'directory instead of file',
+        criteria: [{ acId: 'AC-1', testFile: tmpDir, testNamePattern: '\\[AC-1\\]', testReference: 'ref#AC-1' }],
+        expectedError: /is not a file/,
+      },
+      {
+        label: 'missing acId',
+        criteria: [{ acId: ' ', testFile: validTestFile, testNamePattern: '\\[AC-1\\]', testReference: 'ref#AC-1' }],
+        expectedError: /missing non-empty "acId"/,
+      },
+      {
+        label: 'missing testReference',
+        criteria: [{ acId: 'AC-1', testFile: validTestFile, testNamePattern: '\\[AC-1\\]', testReference: '' }],
+        expectedError: /missing non-empty "testReference"/,
+      },
+    ];
+
+    for (const [idx, testCase] of invalidCases.entries()) {
+      const cfgPath = path.join(tmpDir, `criteria-${idx}.json`);
+      fs.writeFileSync(cfgPath, JSON.stringify({ criteria: testCase.criteria }), 'utf8');
+
+      let fetchCalls = 0;
+      let runnerCalls = 0;
+
+      await assert.rejects(
+        () =>
+          runSpecSyncCi({
+            cwd: tmpDir,
+            criteriaConfigPath: cfgPath,
+            env: {
+              SPECSYNC_CI_WEBHOOK_URL: 'https://example.invalid/webtrigger',
+              SPECSYNC_CI_WEBHOOK_SECRET: 'ephemeral-ci-test-secret',
+              SPECSYNC_ISSUE_KEY: 'SPEC-810',
+              GITHUB_REPOSITORY: 'specsync-org/specsync-demo',
+              GITHUB_WORKFLOW: 'SpecSync CI Verification',
+              GITHUB_RUN_ID: String(424300 + idx),
+              GITHUB_RUN_ATTEMPT: '1',
+              GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+            },
+            testRunner: () => {
+              runnerCalls += 1;
+              return { passed: true, exitCode: 0, stdout: '', stderr: '' };
+            },
+            fetchImpl: async () => {
+              fetchCalls += 1;
+              return { ok: true, status: 200, text: async () => '{}' };
+            },
+          }),
+        testCase.expectedError,
+        `Failed case: ${testCase.label}`
+      );
+
+      assert.equal(runnerCalls, 0, `testRunner should not run for ${testCase.label}`);
+      assert.equal(fetchCalls, 0, `Webtrigger should not be called for ${testCase.label}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runSpecSyncCi using real runCriterionTest subprocess isolates AC-3 failure and rejects zero-match pattern as CI_FAILED', async () => {
+  const { runSpecSyncCi } = await loadCiReportModule();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'specsync-real-'));
+
+  try {
+    const testFile = path.join(tmpDir, 'isolated.test.mjs');
+    fs.writeFileSync(
+      testFile,
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('[AC-1] passes', () => { assert.equal(2 + 2, 4); });",
+        "test('[AC-2] passes', () => { assert.equal('ok', 'ok'); });",
+        "test('[AC-3] fails', () => { assert.equal(35.85, 35.86); });",
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Part A: Real subprocess runner with AC-1 & AC-2 passing and AC-3 failing
+    const harnessPartial = await createCiTestHarness('SPEC-807');
+    const cfgPartial = path.join(tmpDir, 'criteria-partial.json');
+    fs.writeFileSync(
+      cfgPartial,
+      JSON.stringify({
+        criteria: [
+          { acId: 'AC-1', testFile, testNamePattern: '\\[AC-1\\]', testReference: 'isolated.test.mjs#AC-1' },
+          { acId: 'AC-2', testFile, testNamePattern: '\\[AC-2\\]', testReference: 'isolated.test.mjs#AC-2' },
+          { acId: 'AC-3', testFile, testNamePattern: '\\[AC-3\\]', testReference: 'isolated.test.mjs#AC-3' },
+        ],
+      }),
+      'utf8'
+    );
+
+    await assert.rejects(
+      () =>
+        runSpecSyncCi({
+          cwd: tmpDir,
+          criteriaConfigPath: cfgPartial,
+          env: {
+            ...harnessPartial.baseEnv,
+            GITHUB_RUN_ID: '424248',
+            TESTS_STEP_OUTCOME: 'failure',
+          },
+          fetchImpl: harnessPartial.mockFetch,
+        }),
+      /CI_FAILED status was reported/
+    );
+
+    const summaryPartial = await harnessPartial.queryService.getIssueVerificationSummary('SPEC-807');
+    assert.equal(summaryPartial.counts.CI_VERIFIED, 2);
+    assert.equal(summaryPartial.counts.CI_FAILED, 1);
+    const partialMap = new Map(summaryPartial.criteria.map((c) => [c.criterion.criterionId, c.status]));
+    assert.equal(partialMap.get('AC-1'), 'CI_VERIFIED');
+    assert.equal(partialMap.get('AC-2'), 'CI_VERIFIED');
+    assert.equal(partialMap.get('AC-3'), 'CI_FAILED');
+
+    // Part B: Real subprocess runner where AC-3 pattern matches zero tests -> must report CI_FAILED
+    const harnessZero = await createCiTestHarness('SPEC-808');
+    const cfgZero = path.join(tmpDir, 'criteria-zero.json');
+    fs.writeFileSync(
+      cfgZero,
+      JSON.stringify({
+        criteria: [
+          { acId: 'AC-1', testFile, testNamePattern: '\\[AC-1\\]', testReference: 'isolated.test.mjs#AC-1' },
+          { acId: 'AC-2', testFile, testNamePattern: '\\[AC-2\\]', testReference: 'isolated.test.mjs#AC-2' },
+          { acId: 'AC-3', testFile, testNamePattern: '\\[AC-999\\]', testReference: 'isolated.test.mjs#AC-999' },
+        ],
+      }),
+      'utf8'
+    );
+
+    await assert.rejects(
+      () =>
+        runSpecSyncCi({
+          cwd: tmpDir,
+          criteriaConfigPath: cfgZero,
+          env: {
+            ...harnessZero.baseEnv,
+            GITHUB_RUN_ID: '424249',
+            TESTS_STEP_OUTCOME: 'success',
+          },
+          fetchImpl: harnessZero.mockFetch,
+        }),
+      /CI_FAILED status was reported/
+    );
+
+    const summaryZero = await harnessZero.queryService.getIssueVerificationSummary('SPEC-808');
+    assert.equal(summaryZero.counts.CI_VERIFIED, 2);
+    assert.equal(summaryZero.counts.CI_FAILED, 1);
+    const zeroMap = new Map(summaryZero.criteria.map((c) => [c.criterion.criterionId, c.status]));
+    assert.equal(zeroMap.get('AC-1'), 'CI_VERIFIED');
+    assert.equal(zeroMap.get('AC-2'), 'CI_VERIFIED');
+    assert.equal(zeroMap.get('AC-3'), 'CI_FAILED');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

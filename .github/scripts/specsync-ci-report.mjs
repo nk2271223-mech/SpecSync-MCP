@@ -83,27 +83,319 @@ export function buildCiReportPayload({
   };
 }
 
+const CRITERION_JSON_REPORTER_SOURCE = `export default async function* (source) {
+  for await (const event of source) {
+    if (event.type === 'test:pass' || event.type === 'test:fail' || event.type === 'test:summary') {
+      yield JSON.stringify({
+        type: event.type,
+        name: event.data.name,
+        skip: Boolean(event.data.skip),
+        todo: Boolean(event.data.todo),
+        kind: event.data.details?.type,
+        counts: event.data.counts,
+        file: event.data.file,
+      }) + '\\n';
+    }
+  }
+}`;
+
+const CRITERION_JSON_REPORTER_URL =
+  'data:text/javascript;base64,' +
+  Buffer.from(CRITERION_JSON_REPORTER_SOURCE, 'utf8').toString('base64');
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Validates all criterion-to-test mappings up front before running any tests
+ * or delivering any Webtrigger payloads.
+ */
+export function validateCriteriaMappings(criteria, cwd = process.cwd()) {
+  if (!Array.isArray(criteria) || criteria.length === 0) {
+    throw new Error('Criteria configuration must include at least one criterion mapping.');
+  }
+
+  return criteria.map((criterion, index) => {
+    if (!criterion || typeof criterion !== 'object' || Array.isArray(criterion)) {
+      throw new Error(`Invalid criterion mapping at index ${index}: expected an object.`);
+    }
+
+    if (!isNonEmptyString(criterion.acId)) {
+      throw new Error(`Invalid criterion mapping at index ${index}: missing non-empty "acId".`);
+    }
+    const acId = criterion.acId.trim();
+
+    if (!isNonEmptyString(criterion.testFile)) {
+      throw new Error(`Invalid criterion mapping for ${acId}: missing non-empty "testFile".`);
+    }
+    const testFile = criterion.testFile.trim();
+    const resolvedTestFile = path.resolve(cwd, testFile);
+
+    let fileStats;
+    try {
+      fileStats = fs.statSync(resolvedTestFile);
+    } catch {
+      throw new Error(
+        `Invalid criterion mapping for ${acId}: testFile "${testFile}" does not exist.`
+      );
+    }
+    if (!fileStats.isFile()) {
+      throw new Error(
+        `Invalid criterion mapping for ${acId}: testFile "${testFile}" is not a file.`
+      );
+    }
+
+    if (!isNonEmptyString(criterion.testNamePattern)) {
+      throw new Error(
+        `Invalid criterion mapping for ${acId}: missing non-empty "testNamePattern".`
+      );
+    }
+    const testNamePattern = criterion.testNamePattern;
+    try {
+      new RegExp(testNamePattern);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'invalid regex';
+      throw new Error(
+        `Invalid criterion mapping for ${acId}: "testNamePattern" is not a valid regular expression (${reason}).`
+      );
+    }
+
+    if (!isNonEmptyString(criterion.testReference)) {
+      throw new Error(
+        `Invalid criterion mapping for ${acId}: missing non-empty "testReference".`
+      );
+    }
+
+    return {
+      acId,
+      testFile,
+      testNamePattern,
+      testReference: criterion.testReference.trim(),
+    };
+  });
+}
+
+function isFileWrapperEvent(event, resolvedTestFile, testFile, cwd) {
+  if (typeof event.name !== 'string') {
+    return false;
+  }
+  const normalizedName = event.name.trim();
+  if (normalizedName === testFile || normalizedName === resolvedTestFile) {
+    return true;
+  }
+  return path.resolve(cwd, normalizedName) === resolvedTestFile;
+}
+
+/**
+ * Parses NDJSON events emitted by Node's test runner and verifies that at least one
+ * non-skipped, non-todo, non-wrapper test matching `patternRegex` executed and passed.
+ */
+export function evaluateCriterionTestEvents({
+  stdout,
+  resolvedTestFile,
+  testFile,
+  patternRegex,
+  cwd,
+}) {
+  const lines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) {
+    return {
+      ok: false,
+      matchedPassedTests: 0,
+      failedTests: 0,
+      reason: 'Test runner produced no structured test events.',
+    };
+  }
+
+  let matchedPassedTests = 0;
+  let failedEvents = 0;
+  const fileSummaries = [];
+
+  for (const line of lines) {
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return {
+        ok: false,
+        matchedPassedTests: 0,
+        failedTests: failedEvents,
+        reason: 'Test runner produced malformed event output.',
+      };
+    }
+
+    if (event.type === 'test:summary' && typeof event.file === 'string') {
+      fileSummaries.push(event);
+      continue;
+    }
+
+    if (event.type === 'test:fail') {
+      failedEvents += 1;
+      continue;
+    }
+
+    if (
+      event.type === 'test:pass' &&
+      event.kind === 'test' &&
+      !event.skip &&
+      !event.todo &&
+      !isFileWrapperEvent(event, resolvedTestFile, testFile, cwd) &&
+      typeof event.name === 'string' &&
+      patternRegex.test(event.name)
+    ) {
+      matchedPassedTests += 1;
+    }
+  }
+
+  if (fileSummaries.length === 0) {
+    return {
+      ok: false,
+      matchedPassedTests,
+      failedTests: failedEvents,
+      reason: 'Test file executed no test definitions.',
+    };
+  }
+
+  const anySummaryFailure = fileSummaries.some(
+    (summary) => (summary.counts?.failed ?? 0) > 0 || (summary.counts?.cancelled ?? 0) > 0
+  );
+
+  if (failedEvents > 0 || anySummaryFailure) {
+    return {
+      ok: false,
+      matchedPassedTests,
+      failedTests: Math.max(failedEvents, 1),
+      reason: 'One or more matched tests failed or were cancelled.',
+    };
+  }
+
+  if (matchedPassedTests === 0) {
+    return {
+      ok: false,
+      matchedPassedTests: 0,
+      failedTests: 0,
+      reason: 'Test pattern matched zero executed passing tests.',
+    };
+  }
+
+  return {
+    ok: true,
+    matchedPassedTests,
+    failedTests: 0,
+  };
+}
+
 export function runCriterionTest({
   testFile,
   testNamePattern,
   cwd = process.cwd(),
 }) {
-  const args = ['--test'];
-  if (testNamePattern) {
-    args.push('--test-name-pattern', testNamePattern);
+  if (!isNonEmptyString(testFile)) {
+    return {
+      passed: false,
+      exitCode: 1,
+      matchedTests: 0,
+      stdout: '',
+      stderr: 'Missing non-empty testFile.',
+    };
   }
-  args.push(testFile);
+
+  const trimmedTestFile = testFile.trim();
+  const resolvedTestFile = path.resolve(cwd, trimmedTestFile);
+
+  let fileStats;
+  try {
+    fileStats = fs.statSync(resolvedTestFile);
+  } catch {
+    return {
+      passed: false,
+      exitCode: 1,
+      matchedTests: 0,
+      stdout: '',
+      stderr: `Test file does not exist: ${trimmedTestFile}`,
+    };
+  }
+
+  if (!fileStats.isFile()) {
+    return {
+      passed: false,
+      exitCode: 1,
+      matchedTests: 0,
+      stdout: '',
+      stderr: `Test path is not a file: ${trimmedTestFile}`,
+    };
+  }
+
+  if (!isNonEmptyString(testNamePattern)) {
+    return {
+      passed: false,
+      exitCode: 1,
+      matchedTests: 0,
+      stdout: '',
+      stderr: 'Missing non-empty testNamePattern.',
+    };
+  }
+
+  let patternRegex;
+  try {
+    patternRegex = new RegExp(testNamePattern);
+  } catch (error) {
+    return {
+      passed: false,
+      exitCode: 1,
+      matchedTests: 0,
+      stdout: '',
+      stderr: `Invalid testNamePattern regex: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  const args = [
+    '--test',
+    '--test-reporter',
+    CRITERION_JSON_REPORTER_URL,
+    '--test-name-pattern',
+    testNamePattern,
+    trimmedTestFile,
+  ];
+
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
 
   const result = spawnSync(process.execPath, args, {
     cwd,
+    env: childEnv,
     encoding: 'utf8',
   });
 
-  return {
-    passed: result.status === 0,
-    exitCode: result.status ?? 1,
+  if (result.error || result.signal !== null || result.status !== 0) {
+    return {
+      passed: false,
+      exitCode: result.status ?? 1,
+      matchedTests: 0,
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? (result.error ? result.error.message : `Terminated by signal ${result.signal}`),
+    };
+  }
+
+  const evaluation = evaluateCriterionTestEvents({
     stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
+    resolvedTestFile,
+    testFile: trimmedTestFile,
+    patternRegex,
+    cwd,
+  });
+
+  return {
+    passed: evaluation.ok,
+    exitCode: evaluation.ok ? 0 : 1,
+    matchedTests: evaluation.matchedPassedTests,
+    stdout: result.stdout ?? '',
+    stderr: evaluation.ok ? (result.stderr ?? '') : (evaluation.reason ?? result.stderr ?? ''),
   };
 }
 
@@ -195,6 +487,45 @@ export async function deliverSignedCiReport({
   };
 }
 
+const ABORTED_SUITE_CONCLUSIONS = new Set([
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'startup_failure',
+]);
+
+/**
+ * Resolves the CI conclusion for a single acceptance criterion.
+ *
+ * - Aborted/skipped suite outcomes (`cancelled`, `skipped`, `timed_out`, etc.) never
+ *   report `success`, preventing cancelled or infrastructure-failed runs from appearing `CI_VERIFIED`.
+ * - Normal `success` or `failure` suite outcomes evaluate each criterion using its own
+ *   mapped test execution so passing criteria remain `CI_VERIFIED` when another criterion fails.
+ */
+export function resolveCriterionConclusion({
+  suiteOutcome,
+  criterion,
+  cwd,
+  testRunner,
+}) {
+  if (
+    suiteOutcome !== undefined &&
+    suiteOutcome !== '' &&
+    suiteOutcome !== 'success' &&
+    suiteOutcome !== 'failure'
+  ) {
+    return ABORTED_SUITE_CONCLUSIONS.has(suiteOutcome) ? suiteOutcome : 'failure';
+  }
+
+  const testResult = testRunner({
+    testFile: criterion.testFile,
+    testNamePattern: criterion.testNamePattern,
+    cwd,
+  });
+
+  return testResult.passed ? 'success' : 'failure';
+}
+
 export async function runSpecSyncCi({
   env = process.env,
   cwd = process.cwd(),
@@ -245,23 +576,20 @@ export async function runSpecSyncCi({
 
   const configRaw = fs.readFileSync(criteriaConfigPath, 'utf8');
   const config = JSON.parse(configRaw);
-  const criteria = Array.isArray(config.criteria) ? config.criteria : [];
-  if (criteria.length === 0) {
-    throw new Error(`No criteria configured in ${criteriaConfigPath}.`);
-  }
+  const criteria = validateCriteriaMappings(config.criteria, cwd);
 
   let anyTestFailed = suiteOutcome !== undefined && suiteOutcome !== '' && suiteOutcome !== 'success';
   const deliveryResults = [];
 
   for (const criterion of criteria) {
-    const testResult = testRunner({
-      testFile: criterion.testFile,
-      testNamePattern: criterion.testNamePattern,
+    const conclusion = resolveCriterionConclusion({
+      suiteOutcome,
+      criterion,
       cwd,
+      testRunner,
     });
 
-    const passed = testResult.passed && suiteOutcome !== 'failure' && suiteOutcome !== 'cancelled';
-    if (!passed) {
+    if (conclusion !== 'success') {
       anyTestFailed = true;
     }
 
@@ -274,7 +602,7 @@ export async function runSpecSyncCi({
       runId,
       runAttempt,
       runUrl,
-      conclusion: passed ? 'success' : 'failure',
+      conclusion,
       testReference: criterion.testReference,
     });
 
