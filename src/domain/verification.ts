@@ -139,8 +139,9 @@ export function isValidIsoTimestamp(value: string): boolean {
  * - No AI and no CI evidence -> `NOT_VERIFIED`
  * - Only AI evidence -> `AI_REPORTED`
  * - CI evidence present -> `CI_VERIFIED` or `CI_FAILED`, unless a strictly newer
- *   AI submission explicitly references a different commit SHA (indicating new changes
- *   that have not yet been checked by CI), in which case status reverts to `AI_REPORTED`.
+ *   AI submission omits a commit SHA or references a different commit SHA (indicating
+ *   new or uncommitted changes not yet checked by CI), in which case status reverts to
+ *   `AI_REPORTED`.
  */
 export function deriveEffectiveStatus(
   latestAiEvidence?: AiVerificationEvidence,
@@ -153,15 +154,15 @@ export function deriveEffectiveStatus(
   if (latestAiEvidence) {
     const aiTime = Date.parse(latestAiEvidence.timestamp);
     const ciTime = Date.parse(latestCiEvidence.timestamp);
-    const aiCommit = latestAiEvidence.commitSha?.toLowerCase();
-    const ciCommit = latestCiEvidence.commitSha.toLowerCase();
+    // Treat undefined or blank commitSha on newer AI evidence as unverified changes.
+    const aiCommit = latestAiEvidence.commitSha?.trim().toLowerCase() || undefined;
+    const ciCommit = latestCiEvidence.commitSha.trim().toLowerCase();
 
     if (
       !Number.isNaN(aiTime) &&
       !Number.isNaN(ciTime) &&
       aiTime > ciTime &&
-      aiCommit !== undefined &&
-      aiCommit !== ciCommit
+      (aiCommit === undefined || aiCommit !== ciCommit)
     ) {
       return 'AI_REPORTED';
     }

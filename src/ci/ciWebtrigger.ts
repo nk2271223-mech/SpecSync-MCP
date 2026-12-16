@@ -147,8 +147,9 @@ export function createCiWebtriggerHandler(deps: CiWebtriggerDependencies = {}) {
       });
     }
 
+    let recorded;
     try {
-      const recorded = await ciWriter.recordCiVerification({
+      recorded = await ciWriter.recordCiVerification({
         issueKey: payload.issueKey,
         criterionId: resolvedAcId,
         status: payload.derivedStatus,
@@ -163,23 +164,29 @@ export function createCiWebtriggerHandler(deps: CiWebtriggerDependencies = {}) {
         ciRunUrl: payload.runUrl,
         timestamp: payload.timestamp,
       });
-
-      return jsonResponse(200, {
-        accepted: true,
-        issueKey: recorded.issueKey,
-        acId: recorded.criterionId,
-        status: recorded.status,
-        commitSha: recorded.commitSha,
-        runUrl: recorded.ciRunUrl,
-        testReference: recorded.testReference,
-        timestamp: recorded.timestamp,
-        verificationNote: DEFAULT_VERIFICATION_NOTE,
-      });
     } catch {
+      try {
+        // Release the replay guard if persisting CI evidence failed so retries can recover.
+        await backend.delete(replayKey);
+      } catch {
+        // Keep returning a sanitized 500 response even if best-effort cleanup fails.
+      }
       return jsonResponse(500, {
         error: 'INTERNAL_ERROR',
         message: 'Unable to record CI verification result.',
       });
     }
+
+    return jsonResponse(200, {
+      accepted: true,
+      issueKey: recorded.issueKey,
+      acId: recorded.criterionId,
+      status: recorded.status,
+      commitSha: recorded.commitSha,
+      runUrl: recorded.ciRunUrl,
+      testReference: recorded.testReference,
+      timestamp: recorded.timestamp,
+      verificationNote: DEFAULT_VERIFICATION_NOTE,
+    });
   };
 }

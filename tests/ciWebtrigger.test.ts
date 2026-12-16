@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import type { WebTriggerRequest } from '@forge/api';
 import {
   AiEvidenceWriter,
+  assertValidKvsKey,
   CiEvidenceWriter,
   createInMemoryKvsBackend,
   CriterionRepository,
+  KeyBuilder,
+  KvsBackend,
+  SpecSyncValidationError,
   VerificationQueryService,
 } from '../src/storage/specSyncStore';
 import {
@@ -376,4 +380,292 @@ test('allows multiple criteria in one workflow run while blocking duplicate repl
   const attempt2Res = await handler(makeSignedRequest(attempt2Body));
   assert.equal(attempt2Res.statusCode, 200);
   assert.equal((await queryService.listCiEvidenceEvents('SPEC-500', 'AC-1')).length, 2);
+});
+
+test('in-memory KvsBackend.delete validates keys consistently', async () => {
+  const kvs = createInMemoryKvsBackend();
+  await assert.rejects(() => kvs.delete('bad/key'), SpecSyncValidationError);
+  await assert.rejects(() => kvs.delete('a'), SpecSyncValidationError);
+  assertValidKvsKey('replay:ci:abc123');
+});
+
+test('failed evidence write returns 500, releases replay key for retry, and blocks duplicate after retry succeeds', async () => {
+  const baseKvs = createInMemoryKvsBackend();
+  const criterionRepo = new CriterionRepository(baseKvs);
+  await criterionRepo.upsertCriterion({
+    issueKey: 'SPEC-510',
+    criterionId: 'AC-1',
+    description: 'Retry succeeds after transient KVS failure',
+  });
+
+  let failNextEventWrite = true;
+  const deletedKeys: string[] = [];
+
+  const faultyKvs: KvsBackend = {
+    get: (key) => baseKvs.get(key),
+    queryByPrefix: (prefix, limit, cursor) => baseKvs.queryByPrefix(prefix, limit, cursor),
+    setIfAbsent: (key, value, ttl) => baseKvs.setIfAbsent(key, value, ttl),
+    async set(key, value) {
+      if (failNextEventWrite && key.startsWith('evt:ci:')) {
+        failNextEventWrite = false;
+        throw new Error('Simulated transient KVS failure');
+      }
+      return baseKvs.set(key, value);
+    },
+    async delete(key) {
+      deletedKeys.push(key);
+      return baseKvs.delete(key);
+    },
+  };
+
+  const handler = createCiWebtriggerHandler({
+    kvsBackend: faultyKvs,
+    signatureVerifier: createHmacSignatureVerifier({
+      secretProvider: () => TEST_SECRET,
+      now: () => FIXED_NOW_MS,
+    }),
+  });
+  const queryService = new VerificationQueryService(faultyKvs);
+
+  const rawBody = JSON.stringify(
+    makeValidPayload({
+      issueKey: 'SPEC-510',
+      acId: 'AC-1',
+      repository: 'specsync-org/specsync-mcp',
+      runId: '7001',
+      runAttempt: '1',
+    })
+  );
+  const expectedReplayKey = KeyBuilder.ciReplayGuard(
+    'specsync-org/specsync-mcp',
+    '7001',
+    '1',
+    'SPEC-510',
+    'AC-1'
+  );
+
+  // First attempt fails during recordCiVerification -> returns 500 and releases replay key.
+  const firstRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(firstRes.statusCode, 500);
+  assert.deepEqual(deletedKeys, [expectedReplayKey]);
+  assert.equal(await faultyKvs.get(expectedReplayKey), undefined);
+  assert.equal((await queryService.listCiEvidenceEvents('SPEC-510', 'AC-1')).length, 0);
+
+  // Exact retry succeeds without deleting the replay key.
+  const retryRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(retryRes.statusCode, 200);
+  assert.deepEqual(deletedKeys, [expectedReplayKey]);
+  assert.ok(await faultyKvs.get(expectedReplayKey));
+  const summaryAfterRetry = await queryService.getIssueVerificationSummary('SPEC-510');
+  assert.equal(summaryAfterRetry.criteria[0]?.status, 'CI_VERIFIED');
+
+  // Subsequent identical request is blocked with 409 and never deletes the replay key.
+  const duplicateRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(duplicateRes.statusCode, 409);
+  assert.deepEqual(deletedKeys, [expectedReplayKey]);
+  assert.ok(await faultyKvs.get(expectedReplayKey));
+});
+
+test('concurrent duplicate stays 409 while first write is in flight, and later retry succeeds if first fails', async () => {
+  const baseKvs = createInMemoryKvsBackend();
+  const criterionRepo = new CriterionRepository(baseKvs);
+  await criterionRepo.upsertCriterion({
+    issueKey: 'SPEC-511',
+    criterionId: 'AC-1',
+    description: 'Concurrent replay guard while write is in flight',
+  });
+
+  let signalWriteStarted!: () => void;
+  const writeStarted = new Promise<void>((resolve) => {
+    signalWriteStarted = resolve;
+  });
+  let rejectInFlightWrite!: (err: Error) => void;
+  const inFlightWrite = new Promise<void>((_, reject) => {
+    rejectInFlightWrite = reject;
+  });
+
+  let shouldPauseFirstEventWrite = true;
+  const deletedKeys: string[] = [];
+
+  const gatedKvs: KvsBackend = {
+    get: (key) => baseKvs.get(key),
+    queryByPrefix: (prefix, limit, cursor) => baseKvs.queryByPrefix(prefix, limit, cursor),
+    setIfAbsent: (key, value, ttl) => baseKvs.setIfAbsent(key, value, ttl),
+    async set(key, value) {
+      if (shouldPauseFirstEventWrite && key.startsWith('evt:ci:')) {
+        shouldPauseFirstEventWrite = false;
+        signalWriteStarted();
+        await inFlightWrite;
+      }
+      return baseKvs.set(key, value);
+    },
+    async delete(key) {
+      deletedKeys.push(key);
+      return baseKvs.delete(key);
+    },
+  };
+
+  const handler = createCiWebtriggerHandler({
+    kvsBackend: gatedKvs,
+    signatureVerifier: createHmacSignatureVerifier({
+      secretProvider: () => TEST_SECRET,
+      now: () => FIXED_NOW_MS,
+    }),
+  });
+  const queryService = new VerificationQueryService(gatedKvs);
+
+  const rawBody = JSON.stringify(
+    makeValidPayload({
+      issueKey: 'SPEC-511',
+      acId: 'AC-1',
+      repository: 'specsync-org/specsync-mcp',
+      runId: '7002',
+      runAttempt: '1',
+    })
+  );
+
+  const firstPromise = handler(makeSignedRequest(rawBody));
+  await writeStarted;
+
+  // While Request 1 holds the replay key mid-write, concurrent Request 2 is blocked with 409.
+  const concurrentDuplicateRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(concurrentDuplicateRes.statusCode, 409);
+  assert.equal(deletedKeys.length, 0);
+
+  // Request 1 fails during storage write -> returns 500 and releases replay key.
+  rejectInFlightWrite(new Error('Simulated in-flight storage outage'));
+  const firstRes = await firstPromise;
+  assert.equal(firstRes.statusCode, 500);
+  assert.equal(deletedKeys.length, 1);
+
+  // Later retry after failure can now succeed cleanly.
+  const retryRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(retryRes.statusCode, 200);
+  assert.equal((await queryService.listCiEvidenceEvents('SPEC-511', 'AC-1')).length, 1);
+});
+
+test('cleanup failure during write error still returns sanitized 500 without unhandled rejection', async () => {
+  const baseKvs = createInMemoryKvsBackend();
+  const criterionRepo = new CriterionRepository(baseKvs);
+  await criterionRepo.upsertCriterion({
+    issueKey: 'SPEC-512',
+    criterionId: 'AC-1',
+    description: 'Safe 500 when both write and replay cleanup fail',
+  });
+
+  const failingCleanupKvs: KvsBackend = {
+    get: (key) => baseKvs.get(key),
+    queryByPrefix: (prefix, limit, cursor) => baseKvs.queryByPrefix(prefix, limit, cursor),
+    setIfAbsent: (key, value, ttl) => baseKvs.setIfAbsent(key, value, ttl),
+    async set() {
+      throw new Error('KVS write failure token=internal-secret-value');
+    },
+    async delete() {
+      throw new Error('KVS delete failure token=internal-delete-secret');
+    },
+  };
+
+  const handler = createCiWebtriggerHandler({
+    kvsBackend: failingCleanupKvs,
+    signatureVerifier: createHmacSignatureVerifier({
+      secretProvider: () => TEST_SECRET,
+      now: () => FIXED_NOW_MS,
+    }),
+  });
+
+  const rawBody = JSON.stringify(
+    makeValidPayload({
+      issueKey: 'SPEC-512',
+      acId: 'AC-1',
+      repository: 'specsync-org/specsync-mcp',
+      runId: '7003',
+      runAttempt: '1',
+    })
+  );
+
+  const res = await handler(makeSignedRequest(rawBody));
+  assert.equal(res.statusCode, 500);
+  assert.doesNotMatch(res.body ?? '', /internal-secret-value|internal-delete-secret/);
+  assert.deepEqual(JSON.parse(res.body ?? '{}'), {
+    error: 'INTERNAL_ERROR',
+    message: 'Unable to record CI verification result.',
+  });
+});
+
+test('partial write where evt:ci succeeds and latest:ci fails releases replay key without deleting historical event', async () => {
+  const baseKvs = createInMemoryKvsBackend();
+  const criterionRepo = new CriterionRepository(baseKvs);
+  await criterionRepo.upsertCriterion({
+    issueKey: 'SPEC-513',
+    criterionId: 'AC-1',
+    description: 'Partial write failure preserves historical event and allows retry',
+  });
+
+  let failNextLatestWrite = true;
+  const deletedKeys: string[] = [];
+
+  const partialWriteKvs: KvsBackend = {
+    get: (key) => baseKvs.get(key),
+    queryByPrefix: (prefix, limit, cursor) => baseKvs.queryByPrefix(prefix, limit, cursor),
+    setIfAbsent: (key, value, ttl) => baseKvs.setIfAbsent(key, value, ttl),
+    async set(key, value) {
+      if (failNextLatestWrite && key.startsWith('latest:ci:')) {
+        failNextLatestWrite = false;
+        throw new Error('Simulated latest snapshot write failure');
+      }
+      return baseKvs.set(key, value);
+    },
+    async delete(key) {
+      deletedKeys.push(key);
+      return baseKvs.delete(key);
+    },
+  };
+
+  const handler = createCiWebtriggerHandler({
+    kvsBackend: partialWriteKvs,
+    signatureVerifier: createHmacSignatureVerifier({
+      secretProvider: () => TEST_SECRET,
+      now: () => FIXED_NOW_MS,
+    }),
+  });
+  const queryService = new VerificationQueryService(partialWriteKvs);
+
+  const rawBody = JSON.stringify(
+    makeValidPayload({
+      issueKey: 'SPEC-513',
+      acId: 'AC-1',
+      repository: 'specsync-org/specsync-mcp',
+      runId: '7004',
+      runAttempt: '1',
+    })
+  );
+  const expectedReplayKey = KeyBuilder.ciReplayGuard(
+    'specsync-org/specsync-mcp',
+    '7004',
+    '1',
+    'SPEC-513',
+    'AC-1'
+  );
+
+  // First call writes evt:ci:... then fails on latest:ci:... -> returns 500 and deletes only replayKey.
+  const firstRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(firstRes.statusCode, 500);
+  assert.deepEqual(deletedKeys, [expectedReplayKey]);
+  assert.equal((await queryService.listCiEvidenceEvents('SPEC-513', 'AC-1')).length, 1);
+  assert.equal(
+    (await queryService.getIssueVerificationSummary('SPEC-513')).criteria[0]?.status,
+    'NOT_VERIFIED'
+  );
+
+  // Retry succeeds, writes latest:ci:..., and leaves historical evt:ci:... intact.
+  const retryRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(retryRes.statusCode, 200);
+  const events = await queryService.listCiEvidenceEvents('SPEC-513', 'AC-1');
+  assert.equal(events.length, 2);
+  const summary = await queryService.getIssueVerificationSummary('SPEC-513');
+  assert.equal(summary.criteria[0]?.status, 'CI_VERIFIED');
+
+  // Subsequent duplicate after successful retry is blocked with 409.
+  const dupRes = await handler(makeSignedRequest(rawBody));
+  assert.equal(dupRes.statusCode, 409);
 });

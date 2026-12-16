@@ -65,6 +65,7 @@ export interface KvsBackend {
    * Returns `true` if created, or `false` if the key already exists.
    */
   setIfAbsent<T>(key: string, value: T, ttlSeconds?: number): Promise<boolean>;
+  delete(key: string): Promise<void>;
   queryByPrefix<T>(prefix: string, limit?: number, cursor?: string): Promise<KvsQueryPage<T>>;
 }
 
@@ -119,6 +120,10 @@ export const forgeKvsBackend: KvsBackend = {
       }
       throw error;
     }
+  },
+
+  async delete(key: string): Promise<void> {
+    await kvs.delete(key);
   },
 
   async queryByPrefix<T>(
@@ -629,6 +634,11 @@ export function createInMemoryKvsBackend(): KvsBackend {
       }
       store.set(key, structuredClone(value));
       return true;
+    },
+
+    async delete(key: string): Promise<void> {
+      assertValidKvsKey(key);
+      store.delete(key);
     },
 
     async queryByPrefix<T>(

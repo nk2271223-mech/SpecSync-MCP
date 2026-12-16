@@ -90,6 +90,72 @@ test('deriveEffectiveStatus computes NOT_VERIFIED, AI_REPORTED, CI_VERIFIED, CI_
   assert.equal(deriveEffectiveStatus(aiCommit2, ciVerifiedCommit1), 'AI_REPORTED');
 });
 
+test('deriveEffectiveStatus handles newer AI evidence without commitSha and preserves matching or newer CI status', () => {
+  const ciVerified = {
+    eventId: 'c1',
+    issueKey: 'SPEC-2',
+    criterionId: 'AC-1',
+    status: 'CI_VERIFIED' as const,
+    summary: 'Passed in CI',
+    commitSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    ciRunUrl: 'https://github.com/org/repo/actions/runs/10',
+    timestamp: '2026-12-14T12:00:00.000Z',
+    source: 'GITHUB_ACTIONS_CI' as const,
+  };
+
+  const ciFailed = {
+    ...ciVerified,
+    eventId: 'c2',
+    status: 'CI_FAILED' as const,
+    summary: 'Failed in CI',
+  };
+
+  // Newer AI evidence with no commitSha must revert both CI_VERIFIED and CI_FAILED to AI_REPORTED.
+  const newerAiNoSha = {
+    eventId: 'a1',
+    issueKey: 'SPEC-2',
+    criterionId: 'AC-1',
+    claimedStatus: 'AI_REPORTED' as const,
+    summary: 'Local edits before committing',
+    timestamp: '2026-12-14T12:05:00.000Z',
+    source: 'AI_MCP' as const,
+  };
+  assert.equal(deriveEffectiveStatus(newerAiNoSha, ciVerified), 'AI_REPORTED');
+  assert.equal(deriveEffectiveStatus(newerAiNoSha, ciFailed), 'AI_REPORTED');
+
+  // Newer AI evidence with a different commitSha reverts to AI_REPORTED.
+  const newerAiDifferentSha = {
+    ...newerAiNoSha,
+    eventId: 'a2',
+    commitSha: '9999999999999999999999999999999999999999',
+  };
+  assert.equal(deriveEffectiveStatus(newerAiDifferentSha, ciVerified), 'AI_REPORTED');
+
+  // Newer AI evidence referencing the exact same commit (case-insensitive) preserves CI status.
+  const newerAiSameSha = {
+    ...newerAiNoSha,
+    eventId: 'a3',
+    commitSha: 'ABCDEF1234567890ABCDEF1234567890ABCDEF12',
+  };
+  assert.equal(deriveEffectiveStatus(newerAiSameSha, ciVerified), 'CI_VERIFIED');
+  assert.equal(deriveEffectiveStatus(newerAiSameSha, ciFailed), 'CI_FAILED');
+
+  // Older AI evidence (different or missing SHA) is superseded by newer CI evidence.
+  const olderAiDifferentSha = {
+    ...newerAiDifferentSha,
+    eventId: 'a4',
+    timestamp: '2026-12-14T11:55:00.000Z',
+  };
+  const olderAiNoSha = {
+    ...newerAiNoSha,
+    eventId: 'a5',
+    timestamp: '2026-12-14T11:55:00.000Z',
+  };
+  assert.equal(deriveEffectiveStatus(olderAiDifferentSha, ciVerified), 'CI_VERIFIED');
+  assert.equal(deriveEffectiveStatus(olderAiNoSha, ciVerified), 'CI_VERIFIED');
+  assert.equal(deriveEffectiveStatus(olderAiDifferentSha, ciFailed), 'CI_FAILED');
+});
+
 test('KVS key validation rejects slashes and overly long keys', () => {
   const validKey = KeyBuilder.aiEvent('SPEC-1', 'AC-1', '2026-12-14T10:00:00.000Z', 'evt-1');
   assert.equal(validKey, 'evt:ai:SPEC-1:AC-1:20261214T100000000Z:evt-1');
